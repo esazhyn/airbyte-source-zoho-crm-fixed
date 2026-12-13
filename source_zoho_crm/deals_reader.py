@@ -15,6 +15,13 @@ RECORD_BATCH_SIZE = 100
 MANDATORY = ("id", "Deal_Name", "Stage", "Pipeline", "Owner", "Created_Time", "Modified_Time")
 
 
+def build_deals_batches(field_names):
+    # Repeat mandatory fields in every batch to verify identity and record version.
+    extra = [name for name in dict.fromkeys(field_names) if name not in MANDATORY]
+    size = 50 - len(MANDATORY)
+    return [list(MANDATORY) + extra[i:i + size] for i in range(0, len(extra), size)] or [list(MANDATORY)]
+
+
 def parse_time(value):
     if not isinstance(value, str):
         raise ValueError("Deals Modified_Time is missing or invalid")
@@ -131,7 +138,7 @@ class DealsReader:
                     raise RuntimeError("Deals COQL returned a record above the cursor window")
                 last_id = rid
                 yield row["id"], modified
-            if not info["more_records"]:
+            if not info["more_records"] and len(data) < COQL_PAGE_SIZE:
                 return
 
     def _hydrate(self, ids):
