@@ -1,0 +1,197 @@
+"""Bounded-memory Deals reads without the Get Records page_token ceiling."""
+
+import datetime as dt
+import logging
+import re
+import time
+
+import requests
+
+logger = logging.getLogger(__name__)
+UTC = dt.timezone.utc
+COQL_PAGE_SIZE = 2000
+# Keep IDs and field names comfortably below ordinary HTTP URL size limits.
+RECORD_BATCH_SIZE = 100
+MANDATORY = ("id", "Deal_Name", "Stage", "Pipeline", "Owner", "Created_Time", "Modified_Time")
+
+
+def parse_time(value):
+    if not isinstance(value, str):
+        raise ValueError("Deals Modified_Time is missing or invalid")
+    result = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    # Match the historical connector's handling of configured dates without an offset.
+    return result.replace(tzinfo=UTC) if result.tzinfo is None else result.astimezone(UTC)
+
+
+def stamp(value):
+    return value.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def record_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
+        raise ValueError("Zoho returned an invalid record ID")
+    return int(value)
+
+
+class DealsReader:
+    def __init__(self, api_url, authenticator, module, field_batches):
+        if module not in ("Deals", "Potentials"):
+            raise ValueError("Unexpected Deals module API name")
+        self.api_url = api_url.rstrip("/")
+        self.authenticator = authenticator
+        self.module = module
+        self.field_batches = [list(batch) for batch in field_batches]
+        if not self.field_batches or any(
+            len(batch) > 50 or not set(MANDATORY).issubset(batch)
+            for batch in self.field_batches
+        ):
+            raise ValueError("Deals batches must include mandatory fields and at most 50 fields")
+        self.session = requests.Session()
+        self.high_watermark = None
+
+    def close(self):
+        self.session.close()
+
+    def _request(self, method, path, **kwargs):
+        for attempt in range(6):
+            try:
+                response = self.session.request(
+                    method, self.api_url + path,
+                    headers=self.authenticator.get_auth_header(),
+                    timeout=(15, 120), **kwargs
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 5:
+                    raise
+                time.sleep(min(2 ** attempt, 60))
+                continue
+            if response.status_code == 204:
+                return {"data": [], "info": {"more_records": False, "count": 0}}
+            if response.status_code == 429 or 500 <= response.status_code < 600:
+                if attempt < 5:
+                    try:
+                        delay = float(response.headers.get("Retry-After", "0"))
+                    except ValueError:
+                        delay = 0
+                    time.sleep(max(2 ** attempt, min(delay, 120)))
+                    continue
+            if not 200 <= response.status_code < 300:
+                try:
+                    code = response.json().get("code", "UNKNOWN")
+                except (ValueError, AttributeError):
+                    code = "UNKNOWN"
+                if code == "OAUTH_SCOPE_MISMATCH":
+                    raise RuntimeError("Deals COQL/Records access denied: add ZohoCRM.coql.READ and retain existing module scopes")
+                raise RuntimeError("Deals API returned HTTP %s (%s)" % (response.status_code, code))
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise RuntimeError("Deals API returned an invalid data envelope")
+            return payload
+        raise RuntimeError("Deals API retry limit reached")
+
+    def _query(self, last_id, lower, upper, limit=COQL_PAGE_SIZE):
+        criteria = "id > %d" % last_id if last_id else "id is not null"
+        if lower is not None:
+            criteria = "(%s and Modified_Time >= '%s')" % (criteria, stamp(lower))
+        if upper is not None:
+            criteria = "(%s and Modified_Time <= '%s')" % (criteria, stamp(upper))
+        return "select id, Modified_Time from %s where %s order by id asc limit 0, %d" % (
+            self.module, criteria, limit
+        )
+
+    def probe(self):
+        # Check scope without reading a full snapshot.
+        self._request("POST", "/crm/v8/coql", json={"select_query": self._query(0, None, None, 1)})
+
+    def _ids(self, lower, upper):
+        last_id = 0
+        while True:
+            payload = self._request(
+                "POST", "/crm/v8/coql",
+                json={"select_query": self._query(last_id, lower, upper)}
+            )
+            data = payload["data"]
+            info = payload.get("info")
+            if not isinstance(info, dict) or not isinstance(info.get("more_records"), bool):
+                raise RuntimeError("Deals COQL pagination metadata is missing")
+            if len(data) > COQL_PAGE_SIZE or info.get("count", len(data)) != len(data):
+                raise RuntimeError("Deals COQL page count does not match the response")
+            if not data:
+                if info["more_records"]:
+                    raise RuntimeError("Deals COQL returned an empty non-final page")
+                return
+            for row in data:
+                rid = record_id(row.get("id"))
+                if rid <= last_id:
+                    raise RuntimeError("Deals COQL cursor did not advance strictly")
+                modified = parse_time(row.get("Modified_Time"))
+                if lower is not None and modified < lower:
+                    raise RuntimeError("Deals COQL returned a record below the cursor window")
+                if upper is not None and modified > upper:
+                    raise RuntimeError("Deals COQL returned a record above the cursor window")
+                last_id = rid
+                yield row["id"], modified
+            if not info["more_records"]:
+                return
+
+    def _hydrate(self, ids):
+        expected = set(ids)
+        # Fetch every field batch for the same IDs before emitting any of this group.
+        # Retry a group if a record changed during the field-batch reads.
+        for attempt in range(3):
+            merged = {}
+            versions = {}
+            inconsistent = False
+            for batch in self.field_batches:
+                payload = self._request(
+                    "GET", "/crm/v8/" + self.module,
+                    params={"ids": ",".join(ids), "fields": ",".join(batch), "per_page": len(ids)}
+                )
+                if payload.get("info", {}).get("more_records", False):
+                    raise RuntimeError("Deals ID batch was unexpectedly paginated")
+                seen = set()
+                for row in payload["data"]:
+                    rid = row.get("id")
+                    record_id(rid)
+                    if rid not in expected or rid in seen:
+                        raise RuntimeError("Deals ID batch contains unexpected or duplicate IDs")
+                    seen.add(rid)
+                    if not set(MANDATORY).issubset(row):
+                        raise RuntimeError("Deals ID batch is missing mandatory fields")
+                    version = parse_time(row["Modified_Time"])
+                    if rid in versions and versions[rid] != version:
+                        inconsistent = True
+                    versions[rid] = version
+                    merged.setdefault(rid, {}).update(row)
+                if seen != expected:
+                    raise RuntimeError("Deals ID batch incomplete; cursor not committed (record may have been deleted concurrently)")
+            if not inconsistent:
+                return [merged[rid] for rid in ids]
+            logger.warning("Deals changed during field batches; retrying the group (%s/3)", attempt + 1)
+        raise RuntimeError("Deals field batches remained inconsistent; cursor not committed")
+
+    def read(self, *, incremental, cursor):
+        self.high_watermark = None
+        # Full refresh must never inherit an incremental state filter.
+        # Use a fixed incremental upper bound and replay one second at the lower
+        # bound, including records sharing a timestamp. The state is committed by
+        # the stream only after successful exhaustion of the entire iterator.
+        lower = parse_time(cursor) - dt.timedelta(seconds=1) if incremental else None
+        upper = dt.datetime.now(UTC).replace(microsecond=0) if incremental else None
+        high = parse_time(cursor) if incremental else None
+        group = []
+        total = 0
+        for rid, modified in self._ids(lower, upper):
+            group.append(rid)
+            if incremental:
+                high = max(high, modified)
+            if len(group) == RECORD_BATCH_SIZE:
+                yield from self._hydrate(group)
+                total += len(group)
+                group = []
+        if group:
+            yield from self._hydrate(group)
+            total += len(group)
+        if incremental:
+            self.high_watermark = stamp(high)
+        logger.info("Deals keyset read completed: records=%s incremental=%s", total, incremental)
