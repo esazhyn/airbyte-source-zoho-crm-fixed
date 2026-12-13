@@ -18,6 +18,7 @@ from airbyte_cdk.sources.streams.http import HttpStream
 from airbyte_cdk.sources.streams.http.availability_strategy import HttpAvailabilityStrategy
 
 from .api import ZohoAPI
+from .deals_reader import DealsReader, build_deals_batches
 from .deleted_streams import DeletedZohoCrmStream
 from .exceptions import IncompleteMetaDataException, UnknownDataTypeException
 from .types import (
@@ -43,26 +44,22 @@ logger = logging.getLogger(__name__)
 
 
 class DealsAvailabilityStrategy(HttpAvailabilityStrategy):
-    """Lightweight availability probe for Deals — one page=1 request, no full sync."""
+    """Lightweight availability probe for Deals — validate COQL access."""
 
     def check_availability(self, stream, logger: logging.Logger, source=None):
         if not isinstance(stream, ZohoCrmStream) or not is_deals_module(stream.module.api_name, stream.module.module_name):
             return super().check_availability(stream, logger, source)
 
+        reader = None
         try:
-            stream._reset_pagination_state()
-            stream._active_field_batch = ["id"]
-            stream_state = stream.state if hasattr(stream, "state") else {}
-            stream._fetch_next_page(stream_state=stream_state)
+            reader = stream._make_deals_reader()
+            reader.probe()
             return True, None
-        except HTTPError as error:
-            is_available, reason = self.handle_http_error(stream, logger, source, error)
-            if not is_available:
-                reason = f"Unable to read {stream.name} stream. {reason}"
-            return is_available, reason
+        except Exception as error:
+            return False, f"Unable to read {stream.name}: {error}"
         finally:
-            stream._active_field_batch = None
-            stream._reset_pagination_state()
+            if reader is not None:
+                reader.close()
 
 
 class ZohoCrmStream(HttpStream, ABC):
@@ -289,6 +286,7 @@ class IncrementalZohoCrmStream(ZohoCrmStream):
     def __init__(self, authenticator: "requests.auth.AuthBase" = None, config: Mapping[str, Any] = None):
         super().__init__(authenticator)
         self._config = config
+        self._deals_authenticator = authenticator
         self._state = {}
         self._start_datetime = self._config.get("start_datetime") or "1970-01-01T00:00:00+00:00"
 
@@ -302,7 +300,34 @@ class IncrementalZohoCrmStream(ZohoCrmStream):
     def state(self, value: Mapping[str, Any]):
         self._state = value
 
+    def _make_deals_reader(self):
+        # Discovery can expose a fallback schema, but a production Deals read
+        # must not overwrite the destination with a reduced field set.
+        if self.module.fields_metadata_unavailable or not self.module.fields:
+            raise RuntimeError("Deals fields metadata unavailable; refusing partial snapshot")
+        return DealsReader(
+            self.url_base, self._deals_authenticator, self.module.api_name,
+            build_deals_batches(self._collect_record_field_names()),
+        )
+
     def read_records(self, *args, **kwargs) -> Iterable[Mapping[str, Any]]:
+        if is_deals_module(self.module.api_name, self.module.module_name):
+            sync_mode = kwargs.get("sync_mode", args[0] if args else None)
+            mode = getattr(sync_mode, "value", sync_mode)
+            if mode not in ("full_refresh", "incremental"):
+                raise ValueError("Deals sync mode must be full_refresh or incremental")
+            incremental = mode == "incremental"
+            incoming = kwargs.get("stream_state", args[3] if len(args) > 3 else None)
+            cursor = (incoming or self.state).get(self.cursor_field) or self._start_datetime
+            reader = self._make_deals_reader()
+            try:
+                yield from reader.read(incremental=incremental, cursor=cursor)
+                if incremental and reader.high_watermark is not None:
+                    self.state = {self.cursor_field: reader.high_watermark}
+            finally:
+                reader.close()
+            return
+
         for record in super().read_records(*args, **kwargs):
             if self.cursor_field not in record:
                 record = dict(record)
