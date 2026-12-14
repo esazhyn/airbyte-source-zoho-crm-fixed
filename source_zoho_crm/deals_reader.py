@@ -41,7 +41,7 @@ def record_id(value):
 
 
 class DealsReader:
-    def __init__(self, api_url, authenticator, module, field_batches):
+    def __init__(self, api_url, authenticator, module, field_batches, minimum_snapshot_rows=1):
         if module not in ("Deals", "Potentials"):
             raise ValueError("Unexpected Deals module API name")
         self.api_url = api_url.rstrip("/")
@@ -53,6 +53,9 @@ class DealsReader:
             for batch in self.field_batches
         ):
             raise ValueError("Deals batches must include mandatory fields and at most 50 fields")
+        self.minimum_snapshot_rows = int(minimum_snapshot_rows)
+        if self.minimum_snapshot_rows < 1:
+            raise ValueError('Deals minimum snapshot rows must be positive')
         self.session = requests.Session()
         self.high_watermark = None
 
@@ -108,7 +111,22 @@ class DealsReader:
 
     def probe(self):
         # Check scope without reading a full snapshot.
-        self._request("POST", "/crm/v8/coql", json={"select_query": self._query(0, None, None, 1)})
+        result = self._request("POST", "/crm/v8/coql", json={"select_query": self._query(0, None, None, 1)})
+        if not result["data"]:
+            raise RuntimeError("Deals COQL probe returned no rows; refusing to sync")
+        record_id(result["data"][0].get("id"))
+        parse_time(result["data"][0].get("Modified_Time"))
+
+    def _snapshot_count(self):
+        query = "select COUNT(Owner) from %s where id is not null" % self.module
+        payload = self._request("POST", "/crm/v8/coql", json={"select_query": query})
+        data = payload["data"]
+        if len(data) != 1:
+            raise RuntimeError("Deals count query returned an invalid result")
+        value = data[0].get("COUNT(Owner)")
+        if isinstance(value, bool) or not isinstance(value, int) or value < self.minimum_snapshot_rows:
+            raise RuntimeError("Deals count below configured minimum (%s): %s" % (self.minimum_snapshot_rows, value))
+        return value
 
     def _ids(self, lower, upper):
         last_id = 0
@@ -186,6 +204,10 @@ class DealsReader:
         lower = parse_time(cursor) - dt.timedelta(seconds=1) if incremental else None
         upper = dt.datetime.now(UTC).replace(microsecond=0) if incremental else None
         high = parse_time(cursor) if incremental else None
+        self.probe()
+        expected_before = self._snapshot_count() if not incremental else None
+        logger.info("Deals keyset read started: incremental=%s expected_snapshot=%s minimum_snapshot=%s",
+                    incremental, expected_before, self.minimum_snapshot_rows)
         group = []
         total = 0
         for rid, modified in self._ids(lower, upper):
@@ -199,6 +221,11 @@ class DealsReader:
         if group:
             yield from self._hydrate(group)
             total += len(group)
+        if not incremental:
+            expected_after = self._snapshot_count()
+            if total < self.minimum_snapshot_rows or not min(expected_before, expected_after) <= total <= max(expected_before, expected_after):
+                raise RuntimeError("Incomplete Deals snapshot: emitted=%s count_before=%s count_after=%s; refusing successful completion" %
+                                   (total, expected_before, expected_after))
         if incremental:
             self.high_watermark = stamp(high)
         logger.info("Deals keyset read completed: records=%s incremental=%s", total, incremental)
