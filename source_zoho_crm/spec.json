@@ -36,17 +36,31 @@
         "title": "Data Center Location",
         "type": "string",
         "description": "Please choose the region of your Data Center location. More info by this <a href=\"https://www.zoho.com/crm/developer/docs/api/v2/multi-dc.html\">Link</a>",
-        "enum": ["US", "AU", "EU", "IN", "CN", "JP"]
+        "enum": [
+          "US",
+          "AU",
+          "EU",
+          "IN",
+          "CN",
+          "JP"
+        ]
       },
       "environment": {
         "title": "Environment",
         "type": "string",
         "description": "Please choose the environment",
-        "enum": ["Production", "Developer", "Sandbox"]
+        "enum": [
+          "Production",
+          "Developer",
+          "Sandbox"
+        ]
       },
       "start_datetime": {
         "title": "Start Date",
-        "type": ["string", "null"],
+        "type": [
+          "string",
+          "null"
+        ],
         "examples": [
           "2000-01-01",
           "2000-01-01 13:00",
@@ -61,8 +75,21 @@
         "title": "Zoho CRM Edition",
         "type": "string",
         "description": "Choose your Edition of Zoho CRM to determine API Concurrency Limits",
-        "enum": ["Free", "Standard", "Professional", "Enterprise", "Ultimate"],
+        "enum": [
+          "Free",
+          "Standard",
+          "Professional",
+          "Enterprise",
+          "Ultimate"
+        ],
         "default": "Free"
+      },
+      "deals_minimum_snapshot_rows": {
+        "title": "Minimum Deals rows for full refresh",
+        "type": "integer",
+        "minimum": 1,
+        "default": 1,
+        "description": "Reject full refresh snapshots below this minimum. Set near the known historical row count (with room for normal deletions); never lower just to force a successful sync."
       }
     }
   }
