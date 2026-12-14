@@ -44,22 +44,15 @@ logger = logging.getLogger(__name__)
 
 
 class DealsAvailabilityStrategy(HttpAvailabilityStrategy):
-    """Lightweight availability probe for Deals — validate COQL access."""
+    """Do not silently skip a critical stream after a failed availability probe."""
 
     def check_availability(self, stream, logger: logging.Logger, source=None):
         if not isinstance(stream, ZohoCrmStream) or not is_deals_module(stream.module.api_name, stream.module.module_name):
             return super().check_availability(stream, logger, source)
 
-        reader = None
-        try:
-            reader = stream._make_deals_reader()
-            reader.probe()
-            return True, None
-        except Exception as error:
-            return False, f"Unable to read {stream.name}: {error}"
-        finally:
-            if reader is not None:
-                reader.close()
+        # Older CDK versions can skip a stream when availability returns False.
+        # Validate access in read_records instead, where failures fail the sync.
+        return True, None
 
 
 class ZohoCrmStream(HttpStream, ABC):
@@ -308,6 +301,7 @@ class IncrementalZohoCrmStream(ZohoCrmStream):
         return DealsReader(
             self.url_base, self._deals_authenticator, self.module.api_name,
             build_deals_batches(self._collect_record_field_names()),
+            minimum_snapshot_rows=self._config.get('deals_minimum_snapshot_rows', 1),
         )
 
     def read_records(self, *args, **kwargs) -> Iterable[Mapping[str, Any]]:
