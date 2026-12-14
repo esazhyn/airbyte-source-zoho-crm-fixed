@@ -28,9 +28,28 @@ class SourceZohoCrm(AbstractSource):
         api = ZohoAPI(config)
         return api.check_connection()
 
+    def read(self, logger, config, catalog, state=None):
+        # The configured Deals stream must not vanish during dynamic discovery.
+        # Otherwise an overwrite destination could finalize an empty generation.
+        self._configured_deals_names = {
+            item.stream.name for item in catalog.streams
+            if item.stream.name.lower().replace("_", "") in (
+                "incrementaldealszohocrmstream", "incrementalpotentialszohocrmstream"
+            )
+        }
+        try:
+            yield from super().read(logger, config, catalog, state)
+        finally:
+            self._configured_deals_names = set()
+
     def streams(self, config: Mapping[str, Any]) -> List["Stream"]:
         """
         :param config: A Mapping of the user input configuration as defined in the connector spec.
         """
         stream_factory = ZohoStreamFactory(config)
-        return stream_factory.produce()
+        streams = stream_factory.produce()
+        expected = getattr(self, "_configured_deals_names", set())
+        missing = expected - {stream.name for stream in streams}
+        if missing:
+            raise RuntimeError("Configured Deals stream missing from discovery: " + ", ".join(sorted(missing)))
+        return streams
