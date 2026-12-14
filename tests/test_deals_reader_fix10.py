@@ -30,8 +30,8 @@ class FakeReader(DealsReader):
     def _request(self, method, path, **kwargs):
         if method == "POST":
             query = kwargs["json"]["select_query"]
-            if query.startswith("select COUNT(Owner)"):
-                return {"data": [{"COUNT(Owner)": self.expected_count}], "info": {"count": 1, "more_records": False}}
+            if query.startswith("select COUNT(id)"):
+                return {"data": [{"COUNT(id)": self.expected_count}], "info": {"count": 1, "more_records": False}}
             self.queries.append(query)
             match = re.search(r"id > (\d+)", query)
             last = int(match.group(1)) if match else 0
@@ -152,6 +152,25 @@ class TestDealsReader(unittest.TestCase):
             self.assertEqual(len(result), 1)
             self.assertEqual(stream.state["Modified_Time"], TIME)
             self.assertEqual("Modified_Time >=" in reader.queries[0], mode == "incremental")
+
+    def test_snapshot_count_matches_real_zoho_count_id_response(self):
+        reader = DealsReader("https://example.invalid", Mock(), "Deals", [list(MANDATORY)],
+                             minimum_snapshot_rows=100000)
+        reader._request = Mock(return_value={
+            "data": [{"COUNT(id)": 106827}],
+            "info": {"count": 1, "more_records": False},
+        })
+        self.assertEqual(reader._snapshot_count(), 106827)
+        reader._request.assert_called_once_with(
+            "POST", "/crm/v8/coql",
+            json={"select_query": "select COUNT(id) from Deals where id is not null"},
+        )
+
+    def test_snapshot_count_rejects_wrong_response_key(self):
+        reader = DealsReader("https://example.invalid", Mock(), "Deals", [list(MANDATORY)])
+        reader._request = Mock(return_value={"data": [{"COUNT(Owner)": 106827}]})
+        with self.assertRaisesRegex(RuntimeError, "below configured minimum"):
+            reader._snapshot_count()
 
     def test_empty_full_refresh_fails(self):
         reader = FakeReader(0)

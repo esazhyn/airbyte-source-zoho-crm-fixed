@@ -118,12 +118,12 @@ class DealsReader:
         parse_time(result["data"][0].get("Modified_Time"))
 
     def _snapshot_count(self):
-        query = "select COUNT(Owner) from %s where id is not null" % self.module
+        query = "select COUNT(id) from %s where id is not null" % self.module
         payload = self._request("POST", "/crm/v8/coql", json={"select_query": query})
         data = payload["data"]
         if len(data) != 1:
             raise RuntimeError("Deals count query returned an invalid result")
-        value = data[0].get("COUNT(Owner)")
+        value = data[0].get("COUNT(id)")
         if isinstance(value, bool) or not isinstance(value, int) or value < self.minimum_snapshot_rows:
             raise RuntimeError("Deals count below configured minimum (%s): %s" % (self.minimum_snapshot_rows, value))
         return value
