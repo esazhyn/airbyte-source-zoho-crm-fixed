@@ -16,7 +16,7 @@ MANDATORY = ("id", "Deal_Name", "Stage", "Pipeline", "Owner", "Created_Time", "M
 
 
 def build_deals_batches(field_names):
-    # Repeat mandatory fields in every batch to verify identity and record version.
+    # Repeat identity and mandatory fields in each batch; versions come from COQL.
     extra = [name for name in dict.fromkeys(field_names) if name not in MANDATORY]
     size = 50 - len(MANDATORY)
     return [list(MANDATORY) + extra[i:i + size] for i in range(0, len(extra), size)] or [list(MANDATORY)]
@@ -159,18 +159,45 @@ class DealsReader:
             if not info["more_records"] and len(data) < COQL_PAGE_SIZE:
                 return
 
+    def _versions(self, ids):
+        # Get Records may omit Modified_Time even when explicitly requested.
+        # COQL is the authoritative source for this field.
+        expected = set(ids)
+        if not ids or len(expected) != len(ids) or len(ids) > RECORD_BATCH_SIZE:
+            raise ValueError("Invalid Deals version batch")
+        numeric_ids = ",".join(str(record_id(rid)) for rid in ids)
+        query = ("select id, Modified_Time from %s where id in (%s) "
+                 "order by id asc limit 0, 100") % (self.module, numeric_ids)
+        payload = self._request("POST", "/crm/v8/coql", json={"select_query": query})
+        data = payload["data"]
+        info = payload.get("info")
+        if (not isinstance(info, dict) or info.get("more_records") is not False
+                or info.get("count") != len(data)):
+            raise RuntimeError("Deals COQL version batch has invalid pagination metadata")
+        versions = {}
+        for row in data:
+            rid = row.get("id")
+            record_id(rid)
+            if rid not in expected or rid in versions:
+                raise RuntimeError("Deals COQL version batch contains unexpected or duplicate IDs")
+            versions[rid] = parse_time(row.get("Modified_Time"))
+        if set(versions) != expected:
+            raise RuntimeError("Deals COQL version batch incomplete; refusing partial snapshot")
+        return versions
+
     def _hydrate(self, ids):
         expected = set(ids)
-        # Fetch every field batch for the same IDs before emitting any of this group.
-        # Retry a group if a record changed during the field-batch reads.
+        required = set(MANDATORY) - {"Modified_Time"}
+        # Read versions immediately before and after all field batches.
+        # Emit nothing from a group until its IDs and observed versions agree.
         for attempt in range(3):
+            before = self._versions(ids)
             merged = {}
-            versions = {}
-            inconsistent = False
             for batch in self.field_batches:
+                fields = [field for field in batch if field != "Modified_Time"]
                 payload = self._request(
                     "GET", "/crm/v8/" + self.module,
-                    params={"ids": ",".join(ids), "fields": ",".join(batch), "per_page": len(ids)}
+                    params={"ids": ",".join(ids), "fields": ",".join(fields), "per_page": len(ids)}
                 )
                 if payload.get("info", {}).get("more_records", False):
                     raise RuntimeError("Deals ID batch was unexpectedly paginated")
@@ -181,16 +208,15 @@ class DealsReader:
                     if rid not in expected or rid in seen:
                         raise RuntimeError("Deals ID batch contains unexpected or duplicate IDs")
                     seen.add(rid)
-                    if not set(MANDATORY).issubset(row):
+                    if not required.issubset(row):
                         raise RuntimeError("Deals ID batch is missing mandatory fields")
-                    version = parse_time(row["Modified_Time"])
-                    if rid in versions and versions[rid] != version:
-                        inconsistent = True
-                    versions[rid] = version
                     merged.setdefault(rid, {}).update(row)
                 if seen != expected:
                     raise RuntimeError("Deals ID batch incomplete; cursor not committed (record may have been deleted concurrently)")
-            if not inconsistent:
+            after = self._versions(ids)
+            if before == after:
+                for rid in ids:
+                    merged[rid]["Modified_Time"] = stamp(after[rid])
                 return [merged[rid] for rid in ids]
             logger.warning("Deals changed during field batches; retrying the group (%s/3)", attempt + 1)
         raise RuntimeError("Deals field batches remained inconsistent; cursor not committed")

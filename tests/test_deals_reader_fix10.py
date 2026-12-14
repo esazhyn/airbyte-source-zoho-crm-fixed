@@ -22,6 +22,7 @@ class FakeReader(DealsReader):
         self.queries = []
         self.get_calls = 0
         self.expected_count = count
+        self.version_calls = 0
 
     def probe(self):
         # Tested separately against the real reader's request/response handling.
@@ -32,6 +33,22 @@ class FakeReader(DealsReader):
             query = kwargs["json"]["select_query"]
             if query.startswith("select COUNT(id)"):
                 return {"data": [{"COUNT(id)": self.expected_count}], "info": {"count": 1, "more_records": False}}
+            if "id in (" in query:
+                self.version_calls += 1
+                ids = re.search(r"id in \(([^)]+)\)", query).group(1).split(",")
+                modified = TIME
+                if self.failure == "version" and self.version_calls % 2 == 0:
+                    modified = "2026-12-01T10:00:01+00:00"
+                if self.failure == "version_once" and self.version_calls >= 2:
+                    modified = "2026-12-01T10:00:01+00:00"
+                data = [{"id": rid, "Modified_Time": modified} for rid in ids]
+                if self.failure == "version_missing":
+                    data.pop()
+                if self.failure == "version_duplicate":
+                    data.append(data[0])
+                if self.failure == "version_no_time":
+                    data[0].pop("Modified_Time")
+                return {"data": data, "info": {"count": len(data), "more_records": False}}
             self.queries.append(query)
             match = re.search(r"id > (\d+)", query)
             last = int(match.group(1)) if match else 0
@@ -49,14 +66,13 @@ class FakeReader(DealsReader):
         ids = params["ids"].split(",")
         fields = params["fields"].split(",")
         assert len(ids) <= 100 and len(fields) <= 50
+        assert "Modified_Time" not in fields
         if self.failure == "api_error" and self.get_calls == 2:
             raise RuntimeError("simulated API failure")
         data = []
         for rid in ids:
             row = {field: "value-" + field for field in fields}
-            row.update(id=rid, Modified_Time=TIME)
-            if self.failure == "version" and self.get_calls % 2 == 0:
-                row["Modified_Time"] = "2026-12-01T10:00:01+00:00"
+            row.update(id=rid)
             data.append(row)
         if self.failure == "missing" and self.get_calls == 2:
             data.pop()
@@ -110,6 +126,46 @@ class TestDealsReader(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     next(reader.read(incremental=True, cursor=TIME))
                 self.assertIsNone(reader.high_watermark)
+
+    def test_get_records_without_modified_time_uses_coql(self):
+        reader = FakeReader(5)
+        rows = list(reader.read(incremental=False, cursor=None))
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(reader.version_calls, 2)
+        self.assertTrue(all(row["Modified_Time"] == TIME for row in rows))
+        self.assertTrue(all("Pipeline" in row for row in rows))
+
+    def test_changed_group_retries_and_emits_new_coql_version(self):
+        reader = FakeReader(5, failure="version_once")
+        rows = list(reader.read(incremental=False, cursor=None))
+        self.assertEqual(reader.version_calls, 4)
+        self.assertEqual(reader.get_calls, 2)
+        self.assertTrue(all(row["Modified_Time"] == "2026-12-01T10:00:01+00:00"
+                            for row in rows))
+
+    def test_invalid_coql_versions_never_emit_group(self):
+        for failure in ("version_missing", "version_duplicate", "version_no_time"):
+            with self.subTest(failure=failure):
+                reader = FakeReader(5, failure=failure)
+                with self.assertRaises((RuntimeError, ValueError)):
+                    next(reader.read(incremental=False, cursor=None))
+                self.assertIsNone(reader.high_watermark)
+
+    def test_version_query_matches_live_api_and_preserves_large_ids(self):
+        reader = DealsReader("https://example.invalid", Mock(), "Deals", [list(MANDATORY)])
+        ids = ["984727000001691100", "984727000001695086"]
+        reader._request = Mock(return_value={
+            "data": [{"id": rid, "Modified_Time": "2026-12-07T15:10:43+02:00"} for rid in ids],
+            "info": {"count": 2, "more_records": False},
+        })
+        self.assertEqual(reader._versions(ids), {
+            rid: dt.datetime(2026, 12, 7, 13, 10, 43, tzinfo=dt.timezone.utc) for rid in ids
+        })
+        reader._request.assert_called_once_with(
+            "POST", "/crm/v8/coql", json={
+                "select_query": "select id, Modified_Time from Deals where id in "
+                "(984727000001691100,984727000001695086) order by id asc limit 0, 100"
+            })
 
     def test_failure_after_emission_does_not_commit_and_can_retry(self):
         reader = FakeReader(101, failure="api_error")
