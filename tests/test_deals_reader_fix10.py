@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 from source_zoho_crm.deals_reader import (
     DealsReader, MANDATORY, build_deals_batches, parse_time
 )
-from source_zoho_crm.streams import IncrementalZohoCrmStream
+from source_zoho_crm.streams import IncrementalZohoCrmStream, DealsAvailabilityStrategy
+from source_zoho_crm.source import SourceZohoCrm
 
 TIME = "2026-12-01T10:00:00+00:00"
 
@@ -20,10 +21,17 @@ class FakeReader(DealsReader):
         self.failure = failure
         self.queries = []
         self.get_calls = 0
+        self.expected_count = count
+
+    def probe(self):
+        # Tested separately against the real reader's request/response handling.
+        return None
 
     def _request(self, method, path, **kwargs):
         if method == "POST":
             query = kwargs["json"]["select_query"]
+            if query.startswith("select COUNT(Owner)"):
+                return {"data": [{"COUNT(Owner)": self.expected_count}], "info": {"count": 1, "more_records": False}}
             self.queries.append(query)
             match = re.search(r"id > (\d+)", query)
             last = int(match.group(1)) if match else 0
@@ -144,6 +152,48 @@ class TestDealsReader(unittest.TestCase):
             self.assertEqual(len(result), 1)
             self.assertEqual(stream.state["Modified_Time"], TIME)
             self.assertEqual("Modified_Time >=" in reader.queries[0], mode == "incremental")
+
+    def test_empty_full_refresh_fails(self):
+        reader = FakeReader(0)
+        with self.assertRaisesRegex(RuntimeError, "below configured minimum"):
+            list(reader.read(incremental=False, cursor=None))
+
+    def test_incomplete_full_refresh_fails_even_after_emission(self):
+        reader = FakeReader(101)
+        reader.expected_count = 150
+        with self.assertRaisesRegex(RuntimeError, "Incomplete Deals snapshot"):
+            list(reader.read(incremental=False, cursor=None))
+
+    def test_minimum_snapshot_floor(self):
+        reader = FakeReader(5)
+        reader.minimum_snapshot_rows = 90000
+        with self.assertRaisesRegex(RuntimeError, "below configured minimum"):
+            next(reader.read(incremental=False, cursor=None))
+
+    def test_empty_incremental_is_valid(self):
+        reader = FakeReader(0)
+        self.assertEqual(list(reader.read(incremental=True, cursor=TIME)), [])
+        self.assertEqual(reader.high_watermark, TIME)
+
+    def test_empty_probe_is_error(self):
+        reader = DealsReader("https://example.invalid", Mock(), "Deals", [list(MANDATORY)])
+        reader.session.request = Mock(return_value=Mock(status_code=204))
+        with self.assertRaisesRegex(RuntimeError, "probe returned no rows"):
+            reader.probe()
+
+    def test_discovery_does_not_silently_drop_configured_deals(self):
+        source = SourceZohoCrm()
+        source._configured_deals_names = {"incremental_deals_zoho_crm_stream"}
+        with patch("source_zoho_crm.source.ZohoStreamFactory") as factory:
+            factory.return_value.produce.return_value = []
+            with self.assertRaisesRegex(RuntimeError, "missing from discovery"):
+                source.streams({})
+
+    def test_availability_does_not_swallow_deals_error(self):
+        stream = Mock(spec=IncrementalZohoCrmStream)
+        stream.module = SimpleNamespace(api_name="Deals", module_name="Deals")
+        self.assertEqual(DealsAvailabilityStrategy().check_availability(stream, Mock()), (True, None))
+        stream._make_deals_reader.assert_not_called()
 
     def test_timezone_offsets_normalized(self):
         self.assertEqual(parse_time("2026-12-01T12:00:00+02:00"),
