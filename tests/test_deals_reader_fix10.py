@@ -5,9 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from source_zoho_crm.deals_reader import (
-    CONTACTS_MANDATORY, DealsReader, MANDATORY, build_deals_batches, parse_time
+    CONTACTS_MANDATORY, DealsReader, MANDATORY, build_deals_batches, parse_time, minimal_mandatory_fields
 )
-from source_zoho_crm.streams import IncrementalZohoCrmStream, DealsAvailabilityStrategy, module_stream_selected, normalize_stream_name, uses_keyset_reader
+from source_zoho_crm.streams import IncrementalZohoCrmStream, DealsAvailabilityStrategy, module_stream_selected, normalize_stream_name, uses_keyset_reader, ZohoStreamFactory
 from source_zoho_crm.source import SourceZohoCrm
 
 TIME = "2026-12-01T10:00:00+00:00"
@@ -16,7 +16,7 @@ TIME = "2026-12-01T10:00:00+00:00"
 class FakeReader(DealsReader):
     def __init__(self, count, batches=None, failure=None, module="Deals"):
         super().__init__("https://example.invalid", None, module,
-                         batches or [list(CONTACTS_MANDATORY if module == "Contacts" else MANDATORY)])
+                         batches or [list(CONTACTS_MANDATORY if minimal_mandatory_fields(module) else MANDATORY)])
         self.count = count
         self.failure = failure
         self.queries = []
@@ -312,6 +312,71 @@ class ContactsFix14Tests(unittest.TestCase):
         self.assertFalse(module_stream_selected(code_words, names))
         self.assertTrue(module_stream_selected(code_words, None))
         self.assertTrue(module_stream_selected(code_words, None, deleted=True))
+
+class CatalogFix15Tests(unittest.TestCase):
+    def test_catalog_modules_incremental_and_fields(self):
+        for module in ("Products", "Products_form", "Products_Form"):
+            with self.subTest(module=module):
+                fields = ["field_%d" % i for i in range(39)]
+                batches = build_deals_batches(fields, CONTACTS_MANDATORY)
+                reader = FakeReader(201, batches=batches, module=module)
+                meta = SimpleNamespace(api_name=module, module_name=module)
+                self.assertTrue(uses_keyset_reader(meta))
+                rows = list(reader.read(incremental=True, cursor=TIME))
+                self.assertEqual(len(rows), 201)
+                self.assertEqual(reader.high_watermark, TIME)
+                self.assertTrue(all(set(fields).issubset(row) for row in rows))
+                self.assertTrue(all("from " + module in q for q in reader.queries))
+                self.assertTrue(all("Modified_Time >=" in q for q in reader.queries))
+                self.assertNotIn("Deal_Name", rows[0])
+                self.assertEqual(reader.get_calls, 3)
+
+    def test_catalog_empty_delta_preserves_cursor(self):
+        for module in ("Products", "Products_form"):
+            reader = FakeReader(0, module=module)
+            self.assertEqual(list(reader.read(incremental=True, cursor=TIME)), [])
+            self.assertEqual(reader.high_watermark, TIME)
+
+    def test_catalog_state_not_committed_after_partial_failure(self):
+        for module in ("Products", "Products_form"):
+            reader = FakeReader(101, module=module, failure="api_error")
+            records = reader.read(incremental=True, cursor=TIME)
+            for _ in range(100):
+                next(records)
+            with self.assertRaises(RuntimeError):
+                next(records)
+            self.assertIsNone(reader.high_watermark)
+
+    def test_catalog_full_refresh_ignores_cursor_and_checks_count(self):
+        for module in ("Products", "Products_form"):
+            reader = FakeReader(3, module=module)
+            self.assertEqual(len(list(reader.read(incremental=False, cursor=TIME))), 3)
+            self.assertTrue(all("Modified_Time >=" not in q for q in reader.queries))
+            self.assertIsNone(reader.high_watermark)
+            reader.expected_count = 5
+            with self.assertRaises(RuntimeError):
+                list(reader.read(incremental=False, cursor=TIME))
+
+    def test_unrelated_modules_keep_previous_reader(self):
+        for module in ("Accounts", "Code_Words", "CustomModule12", "Products_form_extra"):
+            self.assertFalse(uses_keyset_reader(SimpleNamespace(api_name=module, module_name=module)))
+            with self.assertRaises(ValueError):
+                DealsReader("https://example.invalid", Mock(), module, [list(CONTACTS_MANDATORY)])
+
+    def test_optional_form_deleted_discovery(self):
+        factory = SimpleNamespace(api=Mock(), _config={})
+        factory.api.supports_deleted_records.return_value = False
+        module = SimpleNamespace(api_name="Products_form")
+        self.assertEqual(ZohoStreamFactory._produce_deleted_streams(factory, [module]), [])
+        factory.api.supports_deleted_records.assert_called_once_with("Products_form")
+        from requests import HTTPError, Response
+        response = Response()
+        response.status_code = 403
+        factory.api.supports_deleted_records.side_effect = HTTPError(response=response)
+        self.assertEqual(ZohoStreamFactory._produce_deleted_streams(factory, [module]), [])
+        response.status_code = 500
+        with self.assertRaises(HTTPError):
+            ZohoStreamFactory._produce_deleted_streams(factory, [module])
 
 if __name__ == "__main__":
     unittest.main()

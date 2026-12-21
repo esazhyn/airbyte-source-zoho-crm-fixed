@@ -18,7 +18,7 @@ from airbyte_cdk.sources.streams.http import HttpStream
 from airbyte_cdk.sources.streams.http.availability_strategy import HttpAvailabilityStrategy
 
 from .api import ZohoAPI
-from .deals_reader import CONTACTS_MANDATORY, MANDATORY, DealsReader, build_deals_batches
+from .deals_reader import CONTACTS_MANDATORY, MANDATORY, DealsReader, build_deals_batches, minimal_mandatory_fields
 from .deleted_streams import DeletedZohoCrmStream
 from .exceptions import IncompleteMetaDataException, UnknownDataTypeException
 from .types import (
@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 
 def uses_keyset_reader(module):
-    return is_deals_module(module.api_name, module.module_name) or module.api_name == "Contacts"
+    return is_deals_module(module.api_name, module.module_name) or minimal_mandatory_fields(module.api_name)
 
 
 def normalize_stream_name(name):
@@ -316,8 +316,8 @@ class IncrementalZohoCrmStream(ZohoCrmStream):
         return DealsReader(
             self.url_base, self._deals_authenticator, self.module.api_name,
             build_deals_batches(self._collect_record_field_names(),
-                                CONTACTS_MANDATORY if self.module.api_name == "Contacts" else MANDATORY),
-            minimum_snapshot_rows=(1 if self.module.api_name == "Contacts" else self._config.get('deals_minimum_snapshot_rows', 1)),
+                                CONTACTS_MANDATORY if minimal_mandatory_fields(self.module.api_name) else MANDATORY),
+            minimum_snapshot_rows=(1 if minimal_mandatory_fields(self.module.api_name) else self._config.get('deals_minimum_snapshot_rows', 1)),
         )
 
     def read_records(self, *args, **kwargs) -> Iterable[Mapping[str, Any]]:
@@ -478,10 +478,21 @@ class ZohoStreamFactory:
     def _produce_deleted_streams(self, modules: List[ModuleMeta], configured_read=False) -> List[HttpStream]:
         deleted_streams: List[HttpStream] = []
         for module in modules:
-            if not is_deleted_stream_candidate(module.api_name):
+            optional_form = module.api_name.lower() == "products_form"
+            if not is_deleted_stream_candidate(module.api_name) and not optional_form:
                 continue
-            if not configured_read and not self.api.supports_deleted_records(module.api_name):
-                continue
+            if not configured_read:
+                try:
+                    supported = self.api.supports_deleted_records(module.api_name)
+                except HTTPError as exc:
+                    # Products Form is tenant-specific; do not block unrelated
+                    # discovery if its optional deleted endpoint is unavailable.
+                    if not optional_form or exc.response is None or exc.response.status_code not in (400, 403, 404):
+                        raise
+                    logger.warning("Products Form deleted endpoint unavailable; incremental use requires separate deletion reconciliation")
+                    supported = False
+                if not supported:
+                    continue
 
             stream_cls_name = f"IncrementalDeleted{module.api_name}ZohoCRMStream"
             deleted_stream_cls = type(

@@ -1,4 +1,4 @@
-"""Bounded-memory Deals and Contacts reads without the Get Records page_token ceiling."""
+"""Bounded-memory Deals, Contacts, Products and Products Form reads without the Get Records page_token ceiling."""
 
 import datetime as dt
 import logging
@@ -14,6 +14,15 @@ COQL_PAGE_SIZE = 2000
 RECORD_BATCH_SIZE = 100
 MANDATORY = ("id", "Deal_Name", "Stage", "Pipeline", "Owner", "Created_Time", "Modified_Time")
 CONTACTS_MANDATORY = ("id", "Modified_Time")
+# Keep an explicit allowlist; preserve the actual API name sent by discovery.
+CATALOG_MODULES = frozenset({"products", "products_form"})
+
+def is_catalog_module(api_name):
+    return isinstance(api_name, str) and api_name.lower() in CATALOG_MODULES
+
+def minimal_mandatory_fields(module):
+    return module == "Contacts" or is_catalog_module(module)
+
 
 
 def build_deals_batches(field_names, mandatory=MANDATORY):
@@ -43,12 +52,12 @@ def record_id(value):
 
 class DealsReader:
     def __init__(self, api_url, authenticator, module, field_batches, minimum_snapshot_rows=1):
-        if module not in ("Deals", "Potentials", "Contacts"):
+        if module not in ("Deals", "Potentials", "Contacts") and not is_catalog_module(module):
             raise ValueError("Unexpected keyset module API name")
         self.api_url = api_url.rstrip("/")
         self.authenticator = authenticator
         self.module = module
-        self.mandatory = CONTACTS_MANDATORY if module == "Contacts" else MANDATORY
+        self.mandatory = CONTACTS_MANDATORY if minimal_mandatory_fields(module) else MANDATORY
         self.field_batches = [list(batch) for batch in field_batches]
         if not self.field_batches or any(
             len(batch) > 50 or not set(self.mandatory).issubset(batch)

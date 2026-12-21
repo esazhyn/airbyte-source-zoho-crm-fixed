@@ -35,7 +35,8 @@ class SourceZohoCrm(AbstractSource):
         self._configured_deals_names = {
             item.stream.name for item in catalog.streams
             if item.stream.name.lower().replace("_", "") in (
-                "incrementaldealszohocrmstream", "incrementalpotentialszohocrmstream", "incrementalcontactszohocrmstream"
+                "incrementaldealszohocrmstream", "incrementalpotentialszohocrmstream", "incrementalcontactszohocrmstream",
+                "incrementalproductszohocrmstream", "incrementalproductsformzohocrmstream"
             )
         }
         try:
