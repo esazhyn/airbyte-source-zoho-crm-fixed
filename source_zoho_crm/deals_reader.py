@@ -1,4 +1,4 @@
-"""Bounded-memory Deals reads without the Get Records page_token ceiling."""
+"""Bounded-memory Deals and Contacts reads without the Get Records page_token ceiling."""
 
 import datetime as dt
 import logging
@@ -13,13 +13,14 @@ COQL_PAGE_SIZE = 2000
 # Keep IDs and field names comfortably below ordinary HTTP URL size limits.
 RECORD_BATCH_SIZE = 100
 MANDATORY = ("id", "Deal_Name", "Stage", "Pipeline", "Owner", "Created_Time", "Modified_Time")
+CONTACTS_MANDATORY = ("id", "Modified_Time")
 
 
-def build_deals_batches(field_names):
+def build_deals_batches(field_names, mandatory=MANDATORY):
     # Repeat identity and mandatory fields in each batch; versions come from COQL.
-    extra = [name for name in dict.fromkeys(field_names) if name not in MANDATORY]
-    size = 50 - len(MANDATORY)
-    return [list(MANDATORY) + extra[i:i + size] for i in range(0, len(extra), size)] or [list(MANDATORY)]
+    extra = [name for name in dict.fromkeys(field_names) if name not in mandatory]
+    size = 50 - len(mandatory)
+    return [list(mandatory) + extra[i:i + size] for i in range(0, len(extra), size)] or [list(mandatory)]
 
 
 def parse_time(value):
@@ -42,14 +43,15 @@ def record_id(value):
 
 class DealsReader:
     def __init__(self, api_url, authenticator, module, field_batches, minimum_snapshot_rows=1):
-        if module not in ("Deals", "Potentials"):
-            raise ValueError("Unexpected Deals module API name")
+        if module not in ("Deals", "Potentials", "Contacts"):
+            raise ValueError("Unexpected keyset module API name")
         self.api_url = api_url.rstrip("/")
         self.authenticator = authenticator
         self.module = module
+        self.mandatory = CONTACTS_MANDATORY if module == "Contacts" else MANDATORY
         self.field_batches = [list(batch) for batch in field_batches]
         if not self.field_batches or any(
-            len(batch) > 50 or not set(MANDATORY).issubset(batch)
+            len(batch) > 50 or not set(self.mandatory).issubset(batch)
             for batch in self.field_batches
         ):
             raise ValueError("Deals batches must include mandatory fields and at most 50 fields")
@@ -187,7 +189,7 @@ class DealsReader:
 
     def _hydrate(self, ids):
         expected = set(ids)
-        required = set(MANDATORY) - {"Modified_Time"}
+        required = set(self.mandatory) - {"Modified_Time"}
         # Read versions immediately before and after all field batches.
         # Emit nothing from a group until its IDs and observed versions agree.
         for attempt in range(3):
@@ -218,7 +220,7 @@ class DealsReader:
                 for rid in ids:
                     merged[rid]["Modified_Time"] = stamp(after[rid])
                 return [merged[rid] for rid in ids]
-            logger.warning("Deals changed during field batches; retrying the group (%s/3)", attempt + 1)
+            logger.warning("%s changed during field batches; retrying the group (%s/3)", self.module, attempt + 1)
         raise RuntimeError("Deals field batches remained inconsistent; cursor not committed")
 
     def read(self, *, incremental, cursor):
@@ -232,8 +234,8 @@ class DealsReader:
         high = parse_time(cursor) if incremental else None
         self.probe()
         expected_before = self._snapshot_count() if not incremental else None
-        logger.info("Deals keyset read started: incremental=%s expected_snapshot=%s minimum_snapshot=%s",
-                    incremental, expected_before, self.minimum_snapshot_rows)
+        logger.info("%s keyset read started: incremental=%s expected_snapshot=%s minimum_snapshot=%s",
+                    self.module, incremental, expected_before, self.minimum_snapshot_rows)
         group = []
         total = 0
         for rid, modified in self._ids(lower, upper):
@@ -254,4 +256,4 @@ class DealsReader:
                                    (total, expected_before, expected_after))
         if incremental:
             self.high_watermark = stamp(high)
-        logger.info("Deals keyset read completed: records=%s incremental=%s", total, incremental)
+        logger.info("%s keyset read completed: records=%s incremental=%s", self.module, total, incremental)

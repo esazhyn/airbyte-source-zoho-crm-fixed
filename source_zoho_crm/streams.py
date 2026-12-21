@@ -18,7 +18,7 @@ from airbyte_cdk.sources.streams.http import HttpStream
 from airbyte_cdk.sources.streams.http.availability_strategy import HttpAvailabilityStrategy
 
 from .api import ZohoAPI
-from .deals_reader import DealsReader, build_deals_batches
+from .deals_reader import CONTACTS_MANDATORY, MANDATORY, DealsReader, build_deals_batches
 from .deleted_streams import DeletedZohoCrmStream
 from .exceptions import IncompleteMetaDataException, UnknownDataTypeException
 from .types import (
@@ -43,11 +43,26 @@ EMPTY_BODY_STATUSES = (HTTPStatus.NO_CONTENT, HTTPStatus.NOT_MODIFIED)
 logger = logging.getLogger(__name__)
 
 
+def uses_keyset_reader(module):
+    return is_deals_module(module.api_name, module.module_name) or module.api_name == "Contacts"
+
+
+def normalize_stream_name(name):
+    return name.lower().replace("_", "")
+
+
+def module_stream_selected(module, configured_names, deleted=False):
+    if configured_names is None:
+        return True
+    prefix = "IncrementalDeleted" if deleted else "Incremental"
+    return normalize_stream_name(f"{prefix}{module.api_name}ZohoCRMStream") in configured_names
+
+
 class DealsAvailabilityStrategy(HttpAvailabilityStrategy):
     """Do not silently skip a critical stream after a failed availability probe."""
 
     def check_availability(self, stream, logger: logging.Logger, source=None):
-        if not isinstance(stream, ZohoCrmStream) or not is_deals_module(stream.module.api_name, stream.module.module_name):
+        if not isinstance(stream, ZohoCrmStream) or not uses_keyset_reader(stream.module):
             return super().check_availability(stream, logger, source)
 
         # Older CDK versions can skip a stream when availability returns False.
@@ -90,7 +105,7 @@ class ZohoCrmStream(HttpStream, ABC):
 
     @property
     def availability_strategy(self):
-        if is_deals_module(self.module.api_name, self.module.module_name):
+        if uses_keyset_reader(self.module):
             return DealsAvailabilityStrategy()
         return HttpAvailabilityStrategy()
 
@@ -297,19 +312,20 @@ class IncrementalZohoCrmStream(ZohoCrmStream):
         # Discovery can expose a fallback schema, but a production Deals read
         # must not overwrite the destination with a reduced field set.
         if self.module.fields_metadata_unavailable or not self.module.fields:
-            raise RuntimeError("Deals fields metadata unavailable; refusing partial snapshot")
+            raise RuntimeError(f"{self.module.api_name} fields metadata unavailable; refusing partial snapshot")
         return DealsReader(
             self.url_base, self._deals_authenticator, self.module.api_name,
-            build_deals_batches(self._collect_record_field_names()),
-            minimum_snapshot_rows=self._config.get('deals_minimum_snapshot_rows', 1),
+            build_deals_batches(self._collect_record_field_names(),
+                                CONTACTS_MANDATORY if self.module.api_name == "Contacts" else MANDATORY),
+            minimum_snapshot_rows=(1 if self.module.api_name == "Contacts" else self._config.get('deals_minimum_snapshot_rows', 1)),
         )
 
     def read_records(self, *args, **kwargs) -> Iterable[Mapping[str, Any]]:
-        if is_deals_module(self.module.api_name, self.module.module_name):
+        if uses_keyset_reader(self.module):
             sync_mode = kwargs.get("sync_mode", args[0] if args else None)
             mode = getattr(sync_mode, "value", sync_mode)
             if mode not in ("full_refresh", "incremental"):
-                raise ValueError("Deals sync mode must be full_refresh or incremental")
+                raise ValueError("Keyset sync mode must be full_refresh or incremental")
             incremental = mode == "incremental"
             incoming = kwargs.get("stream_state", args[3] if len(args) > 3 else None)
             cursor = (incoming or self.state).get(self.cursor_field) or self._start_datetime
@@ -399,8 +415,11 @@ class ZohoStreamFactory:
                 module.module_name,
             )
 
-    def produce(self) -> List[HttpStream]:
+    def produce(self, configured_stream_names=None) -> List[HttpStream]:
         modules = self._init_modules_meta()
+        configured = None if configured_stream_names is None else {normalize_stream_name(name) for name in configured_stream_names}
+        record_modules = [m for m in modules if module_stream_selected(m, configured)]
+        deleted_modules = [m for m in modules if module_stream_selected(m, configured, deleted=True)]
         streams = []
 
         def populate_module(module):
@@ -413,11 +432,11 @@ class ZohoStreamFactory:
 
         max_concurrent_request = self.api.max_concurrent_requests
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrent_request) as executor:
-            for batch in chunk(max_concurrent_request, modules):
+            for batch in chunk(max_concurrent_request, record_modules):
                 list(executor.map(lambda module: populate_module(module), batch))
 
         bases = (IncrementalZohoCrmStream,)
-        for module in modules:
+        for module in record_modules:
             stream_cls_attrs = {"url_base": self.api.api_url, "module": module}
             stream_cls_name = f"Incremental{module.api_name}ZohoCRMStream"
             incremental_stream_cls = type(stream_cls_name, bases, stream_cls_attrs)
@@ -453,15 +472,15 @@ class ZohoStreamFactory:
             if schema:
                 streams.append(stream)
 
-        streams.extend(self._produce_deleted_streams(modules))
+        streams.extend(self._produce_deleted_streams(deleted_modules, configured_read=configured is not None))
         return streams
 
-    def _produce_deleted_streams(self, modules: List[ModuleMeta]) -> List[HttpStream]:
+    def _produce_deleted_streams(self, modules: List[ModuleMeta], configured_read=False) -> List[HttpStream]:
         deleted_streams: List[HttpStream] = []
         for module in modules:
             if not is_deleted_stream_candidate(module.api_name):
                 continue
-            if not self.api.supports_deleted_records(module.api_name):
+            if not configured_read and not self.api.supports_deleted_records(module.api_name):
                 continue
 
             stream_cls_name = f"IncrementalDeleted{module.api_name}ZohoCRMStream"

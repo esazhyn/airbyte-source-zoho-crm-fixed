@@ -3,8 +3,7 @@ name: Build and Push Docker Image
 on:
   push:
     branches:
-      - main
-      - fix/zoho-deals-coql-versions-fix13
+      - fix/zoho-contacts-coql-fix14
   pull_request:
     branches:
       - main
@@ -21,18 +20,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build connector image
-        run: docker build -t zoho-fix13-ci .
+        run: docker build -t zoho-fix14-ci .
 
-      - name: Run Deals regression tests in connector image
+      - name: Run Deals and Contacts regression tests in connector image
         run: |
           docker run --rm --entrypoint python \
             -w /airbyte/integration_code \
             -e PYTHONPATH=/airbyte/integration_code \
             -v "${{ github.workspace }}/tests:/tests:ro" \
-            zoho-fix13-ci -m unittest discover -s /tests -p 'test_deals_reader_fix10.py' -v
+            zoho-fix14-ci -m unittest discover -s /tests -p 'test_deals_reader_fix10.py' -v
 
       - name: Validate connector spec
-        run: docker run --rm zoho-fix13-ci spec
+        run: docker run --rm zoho-fix14-ci spec
 
       - name: Log in to GitHub Container Registry
         if: github.event_name == 'push'
@@ -45,6 +44,6 @@ jobs:
       - name: Publish tested image
         if: github.event_name == 'push'
         run: |
-          image=ghcr.io/${{ github.repository_owner }}/airbyte-source-zoho-crm-fixed:0.1.3-fix13
-          docker tag zoho-fix13-ci "$image"
+          image=ghcr.io/${{ github.repository_owner }}/airbyte-source-zoho-crm-fixed:0.1.3-fix14
+          docker tag zoho-fix14-ci "$image"
           docker push "$image"

@@ -5,18 +5,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from source_zoho_crm.deals_reader import (
-    DealsReader, MANDATORY, build_deals_batches, parse_time
+    CONTACTS_MANDATORY, DealsReader, MANDATORY, build_deals_batches, parse_time
 )
-from source_zoho_crm.streams import IncrementalZohoCrmStream, DealsAvailabilityStrategy
+from source_zoho_crm.streams import IncrementalZohoCrmStream, DealsAvailabilityStrategy, module_stream_selected, normalize_stream_name, uses_keyset_reader
 from source_zoho_crm.source import SourceZohoCrm
 
 TIME = "2026-12-01T10:00:00+00:00"
 
 
 class FakeReader(DealsReader):
-    def __init__(self, count, batches=None, failure=None):
-        super().__init__("https://example.invalid", None, "Deals",
-                         batches or [list(MANDATORY)])
+    def __init__(self, count, batches=None, failure=None, module="Deals"):
+        super().__init__("https://example.invalid", None, module,
+                         batches or [list(CONTACTS_MANDATORY if module == "Contacts" else MANDATORY)])
         self.count = count
         self.failure = failure
         self.queries = []
@@ -274,6 +274,44 @@ class TestDealsReader(unittest.TestCase):
         self.assertEqual(parse_time("2026-12-01T12:00:00+02:00"),
                          dt.datetime(2026, 12, 1, 10, tzinfo=dt.timezone.utc))
 
+
+class ContactsFix14Tests(unittest.TestCase):
+    def test_contacts_batches_use_only_contact_mandatory_fields(self):
+        fields = ["field_%d" % i for i in range(60)]
+        batches = build_deals_batches(fields, CONTACTS_MANDATORY)
+        self.assertEqual(len(batches), 2)
+        self.assertTrue(all(len(b) <= 50 and set(CONTACTS_MANDATORY).issubset(b) for b in batches))
+        self.assertNotIn("Deal_Name", batches[0])
+        reader = FakeReader(101, batches=batches, module="Contacts")
+        rows = list(reader.read(incremental=True, cursor=TIME))
+        self.assertEqual(len(rows), 101)
+        self.assertEqual(reader.high_watermark, TIME)
+        self.assertTrue(all(set(fields).issubset(row) for row in rows))
+        self.assertTrue(all("from Contacts" in q for q in reader.queries))
+        self.assertNotIn("Deal_Name", rows[0])
+
+    def test_contacts_dispatch_preserves_state(self):
+        reader = FakeReader(1, module="Contacts")
+        stream = SimpleNamespace(module=SimpleNamespace(api_name="Contacts", module_name="Contacts"),
+                                 cursor_field="Modified_Time", state={"Modified_Time": TIME},
+                                 _start_datetime=TIME, _make_deals_reader=lambda: reader)
+        self.assertTrue(uses_keyset_reader(stream.module))
+        self.assertEqual(len(list(IncrementalZohoCrmStream.read_records(stream, sync_mode="incremental", stream_state=stream.state))), 1)
+        self.assertEqual(stream.state["Modified_Time"], TIME)
+
+    def test_only_configured_modules_are_selected_during_read(self):
+        names = {normalize_stream_name("incremental_contacts_zoho_crm_stream"),
+                 normalize_stream_name("incremental_deleted_deals_zoho_crm_stream")}
+        contacts = SimpleNamespace(api_name="Contacts")
+        deals = SimpleNamespace(api_name="Deals")
+        code_words = SimpleNamespace(api_name="Code_Words")
+        self.assertTrue(module_stream_selected(contacts, names))
+        self.assertFalse(module_stream_selected(contacts, names, deleted=True))
+        self.assertFalse(module_stream_selected(deals, names))
+        self.assertTrue(module_stream_selected(deals, names, deleted=True))
+        self.assertFalse(module_stream_selected(code_words, names))
+        self.assertTrue(module_stream_selected(code_words, None))
+        self.assertTrue(module_stream_selected(code_words, None, deleted=True))
 
 if __name__ == "__main__":
     unittest.main()
